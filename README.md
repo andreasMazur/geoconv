@@ -142,7 +142,7 @@ Eventually, the networks can be trained as any other neural network in the respe
 ## Installation
 1. Install **[BLAS](https://netlib.org/blas/#_reference_blas_version_3_10_0)** and **[CBLAS](https://netlib.org/blas/#_cblas)**:
     ```bash
-    sudo apt install libatlas-base-dev
+    sudo apt install libopenblas-dev
     ```
 
 2. Install **geoconv**:
