@@ -7,7 +7,7 @@ c_extension = Extension(
     "c_extension",
     ["./src/geoconv/preprocessing/dgpc/c_extension/c_extension.c"],
     include_dirs=[np.get_include()],
-    extra_link_args=["-lblas", "-lcblas"]
+    extra_link_args=["-lblas"]  # "-lcblas"
 )
 
 if __name__ == "__main__":
