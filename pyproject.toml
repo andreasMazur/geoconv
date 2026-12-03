@@ -1,9 +1,9 @@
 [build-system]
-requires = ["setuptools>=68.2.2", "numpy>=1.22.0, <=1.26.4"]
+requires = ["setuptools>=68.2.2", "numpy>=2.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-version = "1.0.1"
+version = "1.0.2"
 authors = [{name = "Andreas Mazur"}]
 maintainers = [{name = "Andreas Mazur"}]
 name = "geoconv"
@@ -35,7 +35,7 @@ keywords = [
 ]
 requires-python = ">= 3.10"
 dependencies = [
-    "numpy>=1.22.0, <=1.26.4",
+    "numpy>=1.23.5",
     "tqdm>=4.64.0",
     "trimesh>=3.12.6, <=4.4.7",
     "matplotlib>=3.5.2",
