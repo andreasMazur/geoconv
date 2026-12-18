@@ -4,7 +4,56 @@ import potpourri3d as pp3d
 import numpy as np
 
 
-def compute_parallel_transport(triangle_mesh, source_vertex_indices=None):
+def get_atlas_frames(atlas, fallback_solutions):
+    """Uses the atlas' chart to obtain an 3D ambient space representation of the chart's x-axis.
+
+    Parameters
+    ----------
+    atlas: Atlas
+        The atlas which stores the N charts whose 3D x-axis should be determined.
+    fallback_solutions: np.ndarray
+        An array with three entries that's returned in case the chart is distorted, i.e., when it's containing only
+        the origin vertex. In these cases, no x-axis can be determined.
+
+    Returns
+    -------
+    (np.ndarray, np.ndarray, float):
+        Two arrays of shape (N, 3). The first contains the 3D x-axes of all atlas charts. The second contains 3D y-axes
+        of all atlas charts.
+    """
+    # Determine 2D axis length
+    radial_coordinates = np.linalg.norm(atlas.charts, axis=-1)
+    axis_len = radial_coordinates[np.logical_and(radial_coordinates != np.inf, radial_coordinates > 0.)].mean()
+
+    # Within each chart, determine the x- and the y-axis:
+    # 'chart_indices': (N, )
+    chart_indices = np.arange(atlas.charts.shape[0])
+
+    # 'axes': (N, 2)
+    axes = np.tile(np.array([[axis_len, 0.]]), (atlas.charts.shape[0], 1))
+
+    # Get ambient space representation of chart axes
+    # 'gc_axes': (N, 3)
+    gc_x_axes = atlas.get_ambient_space_coordinates(
+        chart_indices=chart_indices, surface_points=axes, normal_offset=0., verbose=True, processes=atlas.processes
+    )
+    gc_x_axes = gc_x_axes - np.asarray(atlas.triangle_mesh.vertices)
+
+    # Normalize axes lengths to one or add fallback solution to result in case of degenerate charts
+    axis_norms = np.linalg.norm(gc_x_axes, axis=-1)[:, None]
+    assert fallback_solutions.shape[0] == axis_norms.shape[0], (
+        f"You need to provide a fallback solution for each vector that you expect. Currently you expect "
+        f"{fallback_solutions.shape[0]} ambient space vectors but provide only {axis_norms.shape[0]} fallbacks."
+    )
+    gc_x_axes = np.where(axis_norms > 0, gc_x_axes / axis_norms, fallback_solutions)
+
+    # TODO: Account for subsets of indices
+
+    # 'gc_axes': (N, 3)
+    return gc_x_axes
+
+
+def compute_parallel_transport(atlas, source_vertex_indices=None):
     """Computes the parallel transport of x-axes between all pairs of charts of a surface.
 
     This function uses the Vector Heat method to compute parallel transports:
@@ -14,10 +63,46 @@ def compute_parallel_transport(triangle_mesh, source_vertex_indices=None):
     Implementation for the Vector Heat method available at:
     > https://github.com/nmwsharp/potpourri3d
 
+    Furthermore, GeoConv's charts and potpourri3d's MeshVectorHeatSolver initialize local gauges that do not align in
+    general. To address this issue, we follow the idea of the coordinate expression for parallel transports described
+    in Section 3.3.1 in:
+
+    > [Coordinate Independent Convolutional Networks](https://arxiv.org/pdf/2106.06020)
+    > Maurice Weiler, Patrick Forré, Erik Verlinde, and Max Welling
+
+    According to Eq.33, the coordinate expression of a transport is given relative to the selected frames:
+
+    g_\gamma^{A B} = \psi_p^A \circ P_\gamma \circ (\psi_q^B)^{-1} \in GL(d)
+
+    In practice, we compute the transport angle using:
+
+    \theta = atan2(a \times b, a^t b)
+
+    Thereby, 'a' is represented relative to frame A and 'b' is 'a's transport represented relative to frame B. We can
+    simplify this notation by transporting A's x-axis [1 0], which yields the transported vector b = [b_x b_y].
+    Since a = [1 0], we are left with:
+
+    \theta = atan2(b_y, b_x)
+
+    For this, however, we want both 'a' and 'b' to be represented in GeoConv's frames. These do not align with the
+    frames that Potpourri3D's MeshVectorHeatSolver uses. Therefore, we compute basis changes (between 3D LRFs with
+    z-coordinates set to zero):
+
+    - Step 1) Select GC's x-axis: v^{GC} = [1 0 0]
+    - Step 2) Perform a basis change to PP's frame: v_{GC}^{PP} = [x y 0]
+    - Step 3) Compute the transport: P(v_{GC}^{PP})^{PP} = [\tilde{x} \tilde{y}]
+    - Step 4) Perform a basis change back to GC's frame: P(v_{GC}^{PP})_{PP}^{GC} = [b_x b_y 0]
+    - Step 5) Compute \theta = atan2(b_y, b_x)
+
+    The transport angle \theta is now computed relative to GeoConv's frames A and B. Lastly, considering that we
+    interpret the given manifold to be an SO(2)-structure, i.e., all its tangent space bases can be transitioned into
+    each other using rotations from SO(2), we can implement basis changes as rotations of reference directions. The
+    reference direction is given by the zero-degree direction of the polar coordinate system in a tangent space.
+
     Parameters
     ----------
-    triangle_mesh: trimesh.Trimesh
-        The triangle mesh for whose vertex pairs parallel transports shall be computed.
+    atlas: Atlas
+        An atlas containing the triangle mesh for whose vertex pairs parallel transport angles shall be computed.
     source_vertex_indices: np.ndarray | None
         The indices of the source vertices for which parallel transports are required.
 
@@ -29,10 +114,25 @@ def compute_parallel_transport(triangle_mesh, source_vertex_indices=None):
         local chart at vertex 'b'.
     """
     # Initialize solver
+    triangle_mesh = atlas.triangle_mesh
     solver = pp3d.MeshVectorHeatSolver(V=triangle_mesh.vertices, F=triangle_mesh.faces)
 
-    # Transport x-axis
-    transport_vector = np.array([1., 0.])
+    # 3D LRFs from potpourri3d
+    pp_x_axes, pp_y_axes, _ = solver.get_tangent_frames()
+    pp_x_axes = pp_x_axes / np.linalg.norm(pp_x_axes, axis=-1)[:, None]
+    pp_y_axes = pp_y_axes / np.linalg.norm(pp_y_axes, axis=-1)[:, None]
+
+    # Reference direction from GeoConv charts
+    gc_x_axes = get_atlas_frames(atlas, fallback_solutions=pp_x_axes)
+
+    # Step 1 and 2) Represent GeoConv's x-axes in Potpourri3d coordinates
+    gc_x_axes_wrt_pp = np.stack(
+        [
+            np.einsum("vi,vi->v", gc_x_axes, pp_x_axes),
+            np.einsum("vi,vi->v", gc_x_axes, pp_y_axes)
+        ], axis=-1
+    )
+    gc_x_axis_angles_wrt_pp = np.arctan2(gc_x_axes_wrt_pp[:, 1], gc_x_axes_wrt_pp[:, 0])
 
     # All parallel transport angles
     angles_n_x_n = []
@@ -41,16 +141,21 @@ def compute_parallel_transport(triangle_mesh, source_vertex_indices=None):
     if source_vertex_indices is None:
         source_vertex_indices = np.arange(triangle_mesh.vertices.shape[0])
 
-    # Compute the parallel transports
+    # Compute parallel transports
     for idx in tqdm(source_vertex_indices, desc="Computing parallel transport..."):
-        result = solver.transport_tangent_vector(v_ind=idx, vector=transport_vector)
+        # Step 3) Transport Potpourri3d's representation of GeoConv's x-axes
+        result = solver.transport_tangent_vector(v_ind=idx, vector=gc_x_axes_wrt_pp[idx])
 
-        # Compute transport angles using the Vector Heat Method
-        transport_angles = np.arctan2(result[:, 1], result[:, 0])
-        angles = np.mod(transport_angles, 2 * np.pi)
-        angles[np.isclose(angles, 2 * np.pi)] = 0.
-
-        angles_n_x_n.append(angles)
+        # Step 4 and 5) Perform a basis change of the result back into GeoConv coordinates and compute transport angles
+        # from GeoConv representations
+        #
+        # We have: i - start vertex; j - destination vertex; atan2(r_y, r_x) - angle of [r_x r_y] in PP frame
+        #          \theta_{ij}^{PP} = atan2(r_y, r_x) - \alpha_i             [PP transport angle]
+        #          \theta_{ij}^{GC} = \theta_{ij}^{PP} + \alpha_i - \alpha_j [GC transport angle conversion]
+        # Substitute: \theta_{ij}^{GC} = atan2(r_y, r_x) - \alpha_i + \alpha_i - \alpha_j = atan2(r_y, r_x) - \alpha_j
+        transport_angles = np.mod(np.arctan2(result[:, 1], result[:, 0]) - gc_x_axis_angles_wrt_pp, 2 * np.pi)
+        transport_angles[np.isclose(transport_angles, 2 * np.pi)] = 0.
+        angles_n_x_n.append(transport_angles)
 
     # Return the parallel transport angles
     return np.array(angles_n_x_n)
