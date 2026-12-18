@@ -62,30 +62,55 @@ def compute_barycentric_coordinates(atlas, n_radial=2, n_angular=4, radius=0.05,
     return np.array(bc).reshape(n_charts, n_radial, n_angular, 3, 2)
 
 
-def compute_barycentric_coordinates_random_points(atlas, chart_idx, query_points, processes=1):
+def compute_barycentric_coordinates_random_points(atlas, chart_indices, query_points, processes=1, verbose=True):
     """Compute barycentric coordinates for a random set of points within a given chart of an atlas,
 
     Parameters
     ----------
     atlas: Atlas
         The atlas for the underlying mesh.
-    chart_idx: int
-        The index of the chart (i.e., the vertex index of the chart's origin).
+    chart_indices: np.ndarray
+        A 1D-array of shape (N, ). Each entry represents an index of the chart (i.e., the vertex index of the chart's
+        origin). Entry 'chart_indices[i]' is the used chart for 'query_points[i]'.
     query_points: np.ndarray
-        The surface points for which barycentric coordinates shall be computed.
+        A 1D-array of shape (N, 2). The 2D surface points for which barycentric coordinates shall be computed.
+        Entry 'chart_indices[i]' is the used chart for 'query_points[i]'.
     processes: int
         The amount of processes to use for parallel computation.
+    verbose: bool
+        Whether a progress bar should be displayed.
 
     Returns
     -------
     np.ndarray:
-        An array of shape (n_surface_points, 3, 2), that contains the barycentric coordinates of the query points within
-        the selected chart.
+        An array 'bc' of shape (N, 3, 2) that contains all barycentric coordinates. Specifically, 'bc[i]' contains all
+        three barycentric coordinates and their associated vertex indices for 'query_points[i]' in the chart whose
+        origin is located in the vertex with index 'chart_indices[i]'.
     """
-    triples = [(point, atlas.chart_triangles[chart_idx], atlas.chart_faces[chart_idx]) for point in query_points]
-    with Pool(processes) as p:
-        bc = p.starmap(
-            interpolation,
-            tqdm(triples, total=len(triples), postfix="Computing barycentric coordinates.."),
-        )
+    # Check whether each query point can be associated to a chart
+    assert chart_indices.shape[0] == query_points.shape[0], "Each query point must be associated with one chart index!"
+
+    # Create triples
+    triples = [
+        (query_point, atlas.chart_triangles[chart_idx], atlas.chart_faces[chart_idx])
+        for query_point, chart_idx in zip(query_points, chart_indices)
+    ]
+
+    if processes == 1:
+        # A single process doesn't need to initialize a process pool
+        if verbose:
+            bc = [interpolation(*triple) for triple in tqdm(triples, postfix="Computing barycentric coordinates..")]
+        else:
+            bc = [interpolation(*triple) for triple in triples]
+    else:
+        # Multiple processes initialize a process pool
+        with Pool(processes) as p:
+            if verbose:
+                bc = p.starmap(
+                    interpolation, tqdm(triples, total=len(triples), postfix="Computing barycentric coordinates..")
+                )
+            else:
+                bc = p.starmap(interpolation, triples)
+
+    # Put barycentric coordinates into their standard shape (without batch dimension, cf. return doc-string):
     return np.array(bc).reshape(query_points.shape[0], 3, 2)

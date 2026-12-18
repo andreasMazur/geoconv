@@ -1,6 +1,8 @@
 from geoconv.preprocessing.bc.bc_utils import polar_to_cart
-from geoconv.preprocessing.bc.wrapper import compute_barycentric_coordinates, \
+from geoconv.preprocessing.bc.wrapper import (
+    compute_barycentric_coordinates,
     compute_barycentric_coordinates_random_points
+)
 from geoconv.preprocessing.distance_computation import normalize_shape, calculate_local_charts
 from geoconv.utils.parallel_transport import compute_parallel_transport, concat_bc_and_angles
 
@@ -117,7 +119,6 @@ def load_atlas(filepath):
         # Load charts information
         charts = np.array(f[f"charts_information/charts"])
         chart_radii = np.array(f[f"charts_information/chart_radii"])
-        x_axes_indices = np.array(f[f"charts_information/x_axes_indices"])
 
         # Load custom arrays
         custom_arrays = {key: np.array(arr) for key, arr in f["custom_arrays"].items()}
@@ -181,7 +182,6 @@ def load_atlas(filepath):
     # Set triangle mesh and charts
     atlas.triangle_mesh = triangle_mesh
     atlas.charts = charts
-    atlas.x_axes_indices = x_axes_indices
     atlas.chart_radii = chart_radii
     atlas.chart_faces = chart_faces
     atlas.chart_triangles = chart_triangles
@@ -233,8 +233,6 @@ class Atlas:
         The standard deviation of observed geodesic distances among all charts.
     median_chart_radius: float
         The median observed geodesic distance among all charts.
-    x_axes_indices: np.ndarray
-        An array the contains the index of the vertex closest to the reference direction per local chart.
     chart_faces: dict
         A dictionary that contains the faces that can be entirely described by local coordinates of charts.
     chart_triangles: dict
@@ -317,19 +315,6 @@ class Atlas:
         self.avg_chart_radius = self.chart_radii.mean()
         self.std_chart_radius = self.chart_radii.std()
         self.median_chart_radius = np.median(self.chart_radii)
-
-        # Remember x-axis indices to compute parallel transport angles
-        angles = self.charts[..., 1].copy()
-        if self.chart_indices is None:
-            diagonal_entries = np.arange(self.charts.shape[1])
-            self.x_axes_indices = np.array(diagonal_entries)
-            angles[diagonal_entries, diagonal_entries] = np.inf
-        else:
-            self.x_axes_indices = np.array(self.chart_indices)
-            angles[np.arange(len(self.chart_indices)), self.chart_indices] = np.inf
-        angles[angles == -1.] = np.inf
-        has_neighbors_mask = np.logical_not(np.isinf(angles).all(axis=-1))
-        self.x_axes_indices[has_neighbors_mask] = angles.argmin(axis=-1)[has_neighbors_mask]
 
         # Translate charts into cartesian coordinates (required by BC-computation)
         self.charts = polar_to_cart(self.charts[..., 1], self.charts[..., 0])
@@ -426,7 +411,6 @@ class Atlas:
             h5_charts_information = f.create_group("charts_information")
             h5_charts_information.create_dataset("charts", data=self.charts)
             h5_charts_information.create_dataset("chart_radii", data=self.chart_radii)
-            h5_charts_information.create_dataset("x_axes_indices", data=self.x_axes_indices)
 
             # Save chart face information
             h5_charts_faces_information = f.create_group("charts_faces")
@@ -696,19 +680,30 @@ class Atlas:
         else:
             return ax
 
-    def get_ambient_space_coordinates(self, chart_idx, surface_points, normal_offset=0.):
+    def get_ambient_space_coordinates(self,
+                                      chart_indices,
+                                      surface_points,
+                                      normal_offset=0.,
+                                      verbose=True,
+                                      processes=None):
         """Determines the ambient space coordinates of given surface points within a local chart.
 
         Parameters
         ----------
-        chart_idx: int
-            The index of the chart (i.e., the vertex index of the chart's origin).
+        chart_indices: np.ndarray
+            A 1D-array of shape (N, ). Each entry represents an index of the chart (i.e., the vertex index of the
+            chart's origin). Entry 'chart_indices[i]' is the used chart for 'surface_points[i]'.
         surface_points: numpy.ndarray
-            The points for which ambient space coordinates are determined. Any of them needs to be within the local
-            chart.
+            A 1D-array of shape (N, 2), that contains the points for which ambient space coordinates are determined.
+            Any of them needs to be within the local chart. Entry 'chart_indices[i]' is the used chart for
+            'surface_points[i]'.
         normal_offset: float
             This floating number controls how far the ambient points are translated along the point-normal of the
             chart's origin vertex.
+        verbose: bool
+            Whether a progress bar for BC-computation should be displayed.
+        processes: int
+            The number of concurrent processes to use for BC-computation.
 
         Returns
         -------
@@ -716,19 +711,22 @@ class Atlas:
             An array containing the three-dimensional ambient space coordinates for the given surface points.
         """
         # Compute barycentric coordinates
-        bc = compute_barycentric_coordinates_random_points(self, chart_idx, surface_points, processes=self.processes)
+        processes = self.processes if processes is None else processes
+        bc = compute_barycentric_coordinates_random_points(
+            self, chart_indices, surface_points, processes=processes, verbose=verbose
+        )
 
         # Get 3D triangles
         indices = bc[..., 1].astype(np.int32)
         surrounding_ambient_coords = self.triangle_mesh.vertices[indices]
 
         # Get ambient coordinates of query surface points via barycentric coordinates interpolation
-        ambient_coordinates =  np.einsum("bc,bcd->bd", bc[..., 0], surrounding_ambient_coords)
+        ambient_coordinates = np.einsum("bc,bcd->bd", bc[..., 0], surrounding_ambient_coords)
 
-        # Translate along normal vector
-        if normal_offset != 0.:
-            normal_translation = self.triangle_mesh.vertex_normals[chart_idx] * normal_offset
-            ambient_coordinates += normal_translation
+        # TODO: Translate along normal vector
+        # if normal_offset != 0.:
+        #     normal_translation = self.triangle_mesh.vertex_normals[chart_idx] * normal_offset
+        #     ambient_coordinates += normal_translation
 
         return ambient_coordinates
 
@@ -762,10 +760,7 @@ class Atlas:
         source_vertex_indices: np.ndarray
             The source vertex indices.
         """
-        self.parallel_transport = compute_parallel_transport(
-            triangle_mesh=self.triangle_mesh,
-            source_vertex_indices=source_vertex_indices
-        )
+        self.parallel_transport = compute_parallel_transport(atlas=self, source_vertex_indices=source_vertex_indices)
 
     def store_array(self, dictionary):
         """Stores custom arrays in the atlas.
