@@ -122,10 +122,7 @@ def load_atlas(filepath):
 
         # Load custom arrays
         custom_arrays = {key: np.array(arr) for key, arr in f["custom_arrays"].items()}
-        if "chart_indices" in custom_arrays.keys():
-            chart_indices = custom_arrays["chart_indices"]
-        else:
-            chart_indices = range(vertices.shape[0])
+        chart_indices = range(vertices.shape[0])
 
         # Load chart face information
         chart_faces = {}
@@ -195,11 +192,6 @@ def load_atlas(filepath):
     # Set custom arrays
     atlas.custom_arrays = custom_arrays
 
-    if "chart_indices" in atlas.custom_arrays.keys():
-        atlas.chart_indices = chart_indices
-    else:
-        atlas.chart_indices = None
-
     # Return instantiated atlas
     return atlas
 
@@ -239,8 +231,6 @@ class Atlas:
         A dictionary that contains the triangles that can be entirely described by local coordinates of charts.
     barycentric_coordinates: dict
         A dictionary that contains barycentric coordinates that are computed with the given charts.
-    chart_indices: np.ndarray | None
-        The indices of origin vertices around which charts are computed. If 'None', all origin vertices are used.
     """
     def __init__(self,
                  triangle_mesh,
@@ -248,7 +238,6 @@ class Atlas:
                  method="hdm",
                  normalization_method="hdm",
                  processes=1,
-                 chart_indices=None,
                  charts=None):
         """Initializes the object.
             
@@ -264,16 +253,22 @@ class Atlas:
             The charting algorithm used to compute the geodesic diameter for mesh-normalization.
         processes: int
             The number of concurrent processes to compute local charts and barycentric coordinates.
-        chart_indices: np.ndarray | None
-            The vertex indices for which charts shall be computed.
         charts: np.ndarray | None
             When given, existing charts for the given triangle mesh.
         """
+        ######################################################################
+        # Miscellaneous
+        ######################################################################
         self.max_radius = max_radius
         self.method = method
         self.processes = processes
-        self.chart_indices = chart_indices
 
+        # Placeholder for custom numpy arrays (e.g., vertex associated ground truth values)
+        self.custom_arrays = {}
+
+        ######################################################################
+        # I) Chart preparation
+        ######################################################################
         # Normalize mesh
         if normalization_method == "longest_axis":
             self.triangle_mesh = longest_axis_normalization(triangle_mesh)
@@ -290,15 +285,14 @@ class Atlas:
             )
         self.original_geodesic_diameter = geodesic_diameter
 
-        # Local charts
+        # Compute local charts
         if charts is None:
             self.charts = calculate_local_charts(
                 self.triangle_mesh,
                 method=method,
                 processes=processes,
                 max_radius=max_radius,
-                calculate_angle=True,
-                chart_indices=self.chart_indices
+                calculate_angle=True
             )
         else:
             warnings.warn(
@@ -308,7 +302,7 @@ class Atlas:
             )
             self.charts = charts
 
-        # Compute statistics about chart radii
+        # Compute chart radii statistics
         self.chart_radii = np.array([distances[distances != np.inf].max() for distances in self.charts[..., 0]])
         self.max_chart_radius = self.chart_radii.max()
         self.min_chart_radius = self.chart_radii.min()
@@ -316,34 +310,23 @@ class Atlas:
         self.std_chart_radius = self.chart_radii.std()
         self.median_chart_radius = np.median(self.chart_radii)
 
-        # Translate charts into cartesian coordinates (required by BC-computation)
+        ######################################################################
+        # II) Barycentric coordinates preparation
+        ######################################################################
+        self.barycentric_coordinates = {}
+
+        # Convert chart coordinates into cartesian coordinates (required by BC-computation)
         self.charts = polar_to_cart(self.charts[..., 1], self.charts[..., 0])
 
-        # Store faces and triangles
+        # Store faces and triangles (required by BC-computation)
         self.chart_faces = determine_faces_for_charts(triangle_mesh, self.charts)
         self.chart_triangles = {k: np.array(self.charts[k][v]) for k, v in self.chart_faces.items()}
 
-        if self.chart_indices is not None:
-            self.chart_faces = {self.chart_indices[k]: v for k, v in self.chart_faces.items()}
-            self.chart_triangles = {self.chart_indices[k]: v for k, v in self.chart_triangles.items()}
-
-        # Placeholder attribute for barycentric coordinates
-        self.barycentric_coordinates = {}
-
-        # Placeholder attribute for rotation angles computed via parallel transport
+        ######################################################################
+        # III) Compute parallel transport angles relative to GeoConv's charts
+        ######################################################################
         self.parallel_transport = np.array([-1.])
-        if self.chart_indices is None:
-            self.determine_parallel_transport_angles()
-        else:
-            warnings.warn(
-                "Since you've provided 'chart_indices' to the 'Atlas'-initialization, parallel transport angles are "
-                "not computed automatically."
-            )
-
-        # Placeholder for custom numpy arrays (e.g., vertex associated ground truth values)
-        self.custom_arrays = {}
-        if self.chart_indices is not None:
-            self.custom_arrays["chart_indices"] = self.chart_indices
+        self.determine_parallel_transport_angles()
 
     def save_training_data(self, filepath, save_vertices=True, save_parallel_transport=False):
         """Saves only information that is required to train IMCNNs.
@@ -451,7 +434,7 @@ class Atlas:
             for key, arr in self.custom_arrays.items():
                 h5_custom_arrays.create_dataset(key, data=arr, compression="gzip")
 
-            # Make sure that everything is safed
+            # Make sure that everything is saved
             f.flush()
             os.fsync(f._id.get_vfd_handle())
         finally:
@@ -500,9 +483,9 @@ class Atlas:
             Whether to include vertex indices at their corresponding positions in the plot.
         save_path: str
             The path where to save the plot. If the empty string is provided, the plot will not be saved.
-        x_lims: tuple
+        x_lims: tuple | None
             The min- and max values for the x-axis.
-        y_lims: tuple
+        y_lims: tuple | None
             The min- and max values for the y-axis.
         plot_title: bool
             Whether to show the title of the plot.
@@ -752,15 +735,9 @@ class Atlas:
             processes=self.processes if processes is None else processes
         )
 
-    def determine_parallel_transport_angles(self, source_vertex_indices=None):
-        """Computes and stores parallel transport angles.
-
-        Parameters
-        ----------
-        source_vertex_indices: np.ndarray
-            The source vertex indices.
-        """
-        self.parallel_transport = compute_parallel_transport(atlas=self, source_vertex_indices=source_vertex_indices)
+    def determine_parallel_transport_angles(self):
+        """Computes and stores parallel transport angles"""
+        self.parallel_transport = compute_parallel_transport(atlas=self)
 
     def store_array(self, dictionary):
         """Stores custom arrays in the atlas.
@@ -798,6 +775,5 @@ class Atlas:
             method=self.method,
             normalization_method=None,
             processes=self.processes,
-            chart_indices=self.chart_indices,
             charts=charts
         )
