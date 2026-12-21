@@ -22,38 +22,37 @@ def get_atlas_frames(atlas, fallback_solutions):
         of all atlas charts.
     """
     # Determine 2D axis length
+    # 'radial_coordinates': (n_vertices, n_vertices)
     radial_coordinates = np.linalg.norm(atlas.charts, axis=-1)
     axis_len = radial_coordinates[np.logical_and(radial_coordinates != np.inf, radial_coordinates > 0.)].mean()
 
-    # Within each chart, determine the x- and the y-axis:
-    # 'chart_indices': (N, )
-    chart_indices = np.arange(atlas.charts.shape[0])
-
-    # 'axes': (N, 2)
+    # 'axes': (n_vertices, 2)
     axes = np.tile(np.array([[axis_len, 0.]]), (atlas.charts.shape[0], 1))
 
-    # Get ambient space representation of chart axes
-    # 'gc_axes': (N, 3)
+    # Get ambient space representation of all chart axes
+    # 'gc_axes': (n_vertices, 3)
     gc_x_axes = atlas.get_ambient_space_coordinates(
-        chart_indices=chart_indices, surface_points=axes, normal_offset=0., verbose=True, processes=atlas.processes
+        chart_indices=np.arange(atlas.charts.shape[0]),
+        surface_points=axes,
+        normal_offset=0.,
+        verbose=True,
+        processes=atlas.processes
     )
     gc_x_axes = gc_x_axes - np.asarray(atlas.triangle_mesh.vertices)
 
     # Normalize axes lengths to one or add fallback solution to result in case of degenerate charts
+    # 'gc_axes': (n_vertices, 1)
     axis_norms = np.linalg.norm(gc_x_axes, axis=-1)[:, None]
     assert fallback_solutions.shape[0] == axis_norms.shape[0], (
         f"You need to provide a fallback solution for each vector that you expect. Currently you expect "
         f"{fallback_solutions.shape[0]} ambient space vectors but provide only {axis_norms.shape[0]} fallbacks."
     )
-    gc_x_axes = np.where(axis_norms > 0, gc_x_axes / axis_norms, fallback_solutions)
 
-    # TODO: Account for subsets of indices
-
-    # 'gc_axes': (N, 3)
-    return gc_x_axes
+    # 'return': (n_vertices, 3)
+    return np.where(axis_norms > 0, gc_x_axes / axis_norms, fallback_solutions)
 
 
-def compute_parallel_transport(atlas, source_vertex_indices=None):
+def compute_parallel_transport(atlas):
     """Computes the parallel transport of x-axes between all pairs of charts of a surface.
 
     This function uses the Vector Heat method to compute parallel transports:
@@ -103,8 +102,6 @@ def compute_parallel_transport(atlas, source_vertex_indices=None):
     ----------
     atlas: Atlas
         An atlas containing the triangle mesh for whose vertex pairs parallel transport angles shall be computed.
-    source_vertex_indices: np.ndarray | None
-        The indices of the source vertices for which parallel transports are required.
 
     Return
     ------
@@ -118,31 +115,31 @@ def compute_parallel_transport(atlas, source_vertex_indices=None):
     solver = pp3d.MeshVectorHeatSolver(V=triangle_mesh.vertices, F=triangle_mesh.faces)
 
     # 3D LRFs from potpourri3d
+    # 'pp_?_axes': (n_vertices, 3)
     pp_x_axes, pp_y_axes, _ = solver.get_tangent_frames()
     pp_x_axes = pp_x_axes / np.linalg.norm(pp_x_axes, axis=-1)[:, None]
     pp_y_axes = pp_y_axes / np.linalg.norm(pp_y_axes, axis=-1)[:, None]
 
     # Reference direction from GeoConv charts
+    # 'gc_x_axes': (n_vertices, 3)
     gc_x_axes = get_atlas_frames(atlas, fallback_solutions=pp_x_axes)
 
     # Step 1 and 2) Represent GeoConv's x-axes in Potpourri3d coordinates
+    # 'gc_x_axes_wrt_pp': (n_vertices, 2)
     gc_x_axes_wrt_pp = np.stack(
         [
             np.einsum("vi,vi->v", gc_x_axes, pp_x_axes),
             np.einsum("vi,vi->v", gc_x_axes, pp_y_axes)
         ], axis=-1
     )
+    # 'gc_x_axis_angles_wrt_pp': (n_vertices, )
     gc_x_axis_angles_wrt_pp = np.arctan2(gc_x_axes_wrt_pp[:, 1], gc_x_axes_wrt_pp[:, 0])
 
     # All parallel transport angles
     angles_n_x_n = []
 
-    # The indices of the charts, origin of the parallel transports
-    if source_vertex_indices is None:
-        source_vertex_indices = np.arange(triangle_mesh.vertices.shape[0])
-
     # Compute parallel transports
-    for idx in tqdm(source_vertex_indices, desc="Computing parallel transport..."):
+    for idx in tqdm(np.arange(gc_x_axes_wrt_pp.shape[0]), desc="Computing parallel transport..."):
         # Step 3) Transport Potpourri3d's representation of GeoConv's x-axes
         result = solver.transport_tangent_vector(v_ind=idx, vector=gc_x_axes_wrt_pp[idx])
 
