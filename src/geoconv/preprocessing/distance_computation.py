@@ -146,7 +146,7 @@ def calculate_local_charts(triangle_mesh,
                 # Overwrite old file
                 os.rename(f"{atlas_path}_updated.npy", atlas_path)
             else:
-                np.save(atlas_path, chunk_distances.astype(np.float32))
+                np.save(atlas_path, chunk_distances)
         else:
             chart_list.append(chunk_distances)
 
