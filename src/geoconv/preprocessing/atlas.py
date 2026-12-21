@@ -723,10 +723,10 @@ class Atlas:
         # Get ambient coordinates of query surface points via barycentric coordinates interpolation
         ambient_coordinates = np.einsum("bc,bcd->bd", bc[..., 0], surrounding_ambient_coords)
 
-        # TODO: Translate along normal vector
-        # if normal_offset != 0.:
-        #     normal_translation = self.triangle_mesh.vertex_normals[chart_idx] * normal_offset
-        #     ambient_coordinates += normal_translation
+        # Translate along normal vector
+        if normal_offset != 0.:
+            normal_translation = self.triangle_mesh.vertex_normals[chart_indices] * normal_offset
+            ambient_coordinates += normal_translation
 
         return ambient_coordinates
 
