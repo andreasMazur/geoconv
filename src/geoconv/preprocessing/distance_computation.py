@@ -3,13 +3,14 @@ from geoconv.preprocessing.fmm.wrapper import pickable_fmm
 from geoconv.preprocessing.hdm.wrapper import pickable_hdm
 from geoconv.preprocessing.tp.wrapper import pickable_tp
 from geoconv.preprocessing.tp.angles import compute_angles_for_distances
+from geoconv.utils.misc import chunkify
 
-from multiprocessing import Pool
+from concurrent.futures import ProcessPoolExecutor
 from tqdm import tqdm
 
 import numpy as np
-import math
 import trimesh
+import os
 
 
 def calculate_local_charts(triangle_mesh,
@@ -17,8 +18,10 @@ def calculate_local_charts(triangle_mesh,
                            processes=1,
                            max_radius=np.inf,
                            calculate_angle=True,
-                           process_description="",
-                           chart_indices=None):
+                           chart_indices=None,
+                           chunks=1,
+                           atlas_path="",
+                           timeout=60):
     """Calculates local charts on triangle meshes.
 
     Parameters
@@ -33,82 +36,125 @@ def calculate_local_charts(triangle_mesh,
         The maximum radius for a local chart.
     calculate_angle: bool
         Whether to calculate angles.
-    process_description: str
-        A description to show in the progress bar.
     chart_indices: np.ndarray | None
         The indices of origin vertices around which charts are computed. If 'None', all origin vertices are used.
+    chunks: int
+        The number of chunks the triangle mesh is divided into during chart-computation.
+    atlas_path: str
+        Provide a string in case intermediate geodesic distance results should be stored on the disk instead of RAM.
+    timeout: int
+        The time in seconds to wait for a sub-process to finish.
 
     Returns
     -------
-    np.ndarray:
-        The computed local charts.
+    np.ndarray | None:
+        The computed local charts. Returns 'None' in case chunks are stored on disk instead of RAM.
     """
     assert processes > 0, "Number of processes must be greater than 0."
     assert method in ["hdm", "fmm", "dgpc", "tp"], (
         "Choose either 'hdm', 'fmm', 'dgpc' or 'tp' as distance calculation method."
     )
 
-    mesh_vertices = np.array(triangle_mesh.vertices)
-    mesh_faces = np.array(triangle_mesh.faces)
-    n_vertices = mesh_vertices.shape[0]
-
     # Divide indices into subsets for which the solver should calculate distances in parallel
+    n_vertices = triangle_mesh.vertices.shape[0]
     all_vertex_indices = np.arange(n_vertices) if chart_indices is None else chart_indices
-    if all_vertex_indices.shape[0] % processes != 0:
-        chunk_size = math.floor(all_vertex_indices.shape[0] / processes)
-        index_subsets = [all_vertex_indices[p * chunk_size:(p + 1) * chunk_size] for p in range(processes+1)]
-    else:
-        index_subsets = np.split(all_vertex_indices, processes)
+    all_vertex_indices = chunkify(arr=all_vertex_indices, chunks=chunks)
 
-    # Compute geodesic distances (and angles if method = "dgpc")
-    with Pool(processes) as p:
-        # Choose method
-        if method == "hdm":
-            method_fn = pickable_hdm
-            arg_list = [(idx_subset, mesh_vertices, mesh_faces) for idx_subset in index_subsets]
-        elif method == "fmm":
-            method_fn = pickable_fmm
-            arg_list = [(idx_subset, mesh_vertices, mesh_faces) for idx_subset in index_subsets]
-        elif method == "dgpc":
-            method_fn = pickable_dgpc
-            arg_list = [(idx_subset, mesh_vertices, mesh_faces, max_radius) for idx_subset in index_subsets]
-        elif method == "tp":
-            method_fn = pickable_tp
-            arg_list = [(idx_subset, mesh_vertices, max_radius) for idx_subset in index_subsets]
+    # Compute geodesic distances and angles per chunk
+    chart_list = []
+    for chunk_idx, idx_subset in enumerate(all_vertex_indices):
+        # Split vertex indices onto processes
+        process_chunks = chunkify(idx_subset, chunks=processes)
+
+        # ProcessPoolExecutor raises 'BrokenProcessPool' if a worker exits abruptly
+        # (for example, when the OS kills it for excessive memory use)
+        with ProcessPoolExecutor(max_workers=processes) as p:
+            # Choose method
+            if method == "hdm":
+                method_fn = pickable_hdm
+                arg_list = [(p_subset, triangle_mesh.vertices, triangle_mesh.faces) for p_subset in process_chunks]
+            elif method == "fmm":
+                method_fn = pickable_fmm
+                arg_list = [(p_subset, triangle_mesh.vertices, triangle_mesh.faces) for p_subset in process_chunks]
+            elif method == "dgpc":
+                method_fn = pickable_dgpc
+                arg_list = [
+                    (p_subset, triangle_mesh.vertices, triangle_mesh.faces, max_radius) for p_subset in process_chunks
+                ]
+            elif method == "tp":
+                method_fn = pickable_tp
+                arg_list = [(p_subset, triangle_mesh.vertices, max_radius) for p_subset in process_chunks]
+            else:
+                raise RuntimeError("Unknown method for calculating geodesic distances.")
+
+            # Initiate parallel computation
+            futures = [p.submit(method_fn, *args) for args in arg_list]
+            chunk_distances = [
+                future.result(timeout=timeout)
+                for future in tqdm(
+                    futures,
+                    total=len(futures),
+                    postfix=f"Computing local charts using '{method}' for chunk {chunk_idx}/{chunks}"
+                )
+            ]
+
+        # Convert chunk distances to array
+        chunk_distances = np.concatenate(chunk_distances, axis=0)
+
+        # Truncate distances at max radius
+        if method in ["dgpc", "tp"]:
+            # Set distances > max_radius to np.inf and their angles to -1.
+            chunk_distances[chunk_distances[..., 0] > max_radius, 0] = np.inf
+            chunk_distances[chunk_distances[..., 0] > max_radius, 1] = -1.
         else:
-            raise RuntimeError("Unknown method for calculating geodesic distances.")
+            chunk_distances[chunk_distances > max_radius] = np.inf
 
-        # Initiate parallel computation
-        if process_description == "":
-            process_description = f"Computing local charts using '{method}'"
-        distances = p.starmap(
-            method_fn,
-            tqdm(arg_list, total=len(index_subsets), postfix=process_description)
-        )
-    distances = np.concatenate(distances, axis=0)
+        # Compute or remove angles (depending on selected charting algorithm and function arguments)
+        if calculate_angle and method not in ["dgpc", "tp"]:
+            # Compute angles using tangent plane projections
+            chunk_angles = compute_angles_for_distances(triangle_mesh, chunk_distances, chart_indices=idx_subset)
 
-    if method in ["dgpc", "tp"]:
-        # Set distances > max_radius to np.inf and their angles to -1.
-        distances[distances[..., 0] > max_radius, 0] = np.inf
-        distances[distances[..., 0] > max_radius, 1] = -1.
+            # Combine distances and angles to local charts
+            chunk_distances = np.stack([chunk_distances, chunk_angles], axis=-1)
+        elif not calculate_angle and method in ["dgpc", "tp"]:
+            # DGPC/TP-algorithm returns both radial- and angular coordinates.
+            # Thus, if user expects only distances, we extract them here.
+            chunk_distances = chunk_distances[..., 0]
 
-        # The DGPC/TP-algorithm returns both radial- and angular coordinates.
-        # Thus, if user expects only distances, we extract them here.
-        if not calculate_angle:
-            distances = distances[..., 0]
+        # Remember charts
+        if len(atlas_path) > 0:
+            if os.path.isfile(atlas_path):
+                # Load existing charts via memory mapped array
+                existing_charts = np.load(atlas_path, mmap_mode="r")
 
-        # DGPC algorithm computes distances only up to max_radius internally.
-        return distances
-    distances[distances > max_radius] = np.inf
+                # Create new array on disk
+                complete_atlas = np.lib.format.open_memmap(
+                    f"{atlas_path}_updated.npy",
+                    mode="w+",
+                    dtype=existing_charts.dtype,
+                    shape=(existing_charts.shape[0] + chunk_distances.shape[0], *existing_charts.shape[1:])
+                )
 
-    if calculate_angle:
-        # Compute angles using tangent plane projections
-        angles = compute_angles_for_distances(triangle_mesh, distances, chart_indices)
+                # Add new chunks to old chunks
+                complete_atlas[:existing_charts.shape[0]] = existing_charts
+                complete_atlas[existing_charts.shape[0]:] = chunk_distances
+                complete_atlas.flush()
 
-        # Combine distances and angles to local charts
-        return np.stack([distances, angles], axis=-1)
+                # Clear RAM
+                del complete_atlas, existing_charts
+
+                # Overwrite old file
+                os.rename(f"{atlas_path}_updated.npy", atlas_path)
+            else:
+                np.save(atlas_path, chunk_distances.astype(np.float32))
+        else:
+            chart_list.append(chunk_distances)
+
+    # Return all charts. If too large for RAM, use memory-mapped array
+    if len(atlas_path) == 0:
+        return np.concatenate(chart_list, axis=0)
     else:
-        return distances
+        return np.load(atlas_path, mmap_mode="r")
 
 
 def normalize_shape(triangle_mesh, method="hdm", processes=1):
@@ -136,7 +182,6 @@ def normalize_shape(triangle_mesh, method="hdm", processes=1):
         processes=processes,
         max_radius=np.inf,
         calculate_angle=False,
-        process_description=f"Normalizing shape using {method}",
         chart_indices=None
     )
     geodesic_diameter = distances.max()
@@ -144,4 +189,3 @@ def normalize_shape(triangle_mesh, method="hdm", processes=1):
     normalized_vertices = normalized_vertices - np.mean(normalized_vertices, axis=0)
 
     return trimesh.Trimesh(vertices=normalized_vertices, faces=np.array(triangle_mesh.faces)), geodesic_diameter
-

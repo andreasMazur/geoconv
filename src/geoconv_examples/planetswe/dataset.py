@@ -1,4 +1,3 @@
-from geoconv.preprocessing.distance_computation import normalize_shape
 from geoconv_examples.planetswe.training_configs.dictionaries import PLANETSWE_NORM_VALUES
 
 from tqdm import tqdm
@@ -32,11 +31,15 @@ def create_sphere(colatitude_theta, longitude_phi, process=False):
     if 2 * np.pi in longitude_phi:
         raise RuntimeError("Do not include 2*PI into longitude angles (use 0 instead).")
 
+    # Create point-cloud of uni-sphere
     theta_grid, phi_grid = np.meshgrid(colatitude_theta, longitude_phi, indexing="ij")
     x = np.sin(theta_grid) * np.cos(phi_grid)
     y = np.sin(theta_grid) * np.sin(phi_grid)
     z = np.cos(theta_grid)
-    spherical_point_cloud = np.stack([x, y, z], axis=-1).reshape(-1, 3)
+
+    # We want a geodesic diameter (g) of 1:
+    # U = 2 \pi r, set U = 2 * g => 2 * g = 2 \pi r <=> (g / \pi) = r, g = 1 => (1 / \pi) = r
+    spherical_point_cloud = (1 / np.pi) * np.stack([x, y, z], axis=-1).reshape(-1, 3)
 
     n_colatitude_indices, n_longitude_indices = colatitude_theta.shape[0], longitude_phi.shape[0]
     faces = []
@@ -53,17 +56,13 @@ def create_sphere(colatitude_theta, longitude_phi, process=False):
     return trimesh.Trimesh(vertices=spherical_point_cloud, faces=np.array(faces), process=process)
 
 
-def create_planetswe_sphere(path, normalization_method="hdm", processes=1):
+def create_planetswe_sphere(path):
     """Creates a sphere from the longitude and colatitude angles contained in the planetswe dataset.
 
     Parameters
     ----------
     path: str
         The path to the directory "planetswe".
-    normalization_method: str
-        The method used to normalize the shape. Either "fmm" or "hdm".
-    processes: int
-        The number of concurrent processes used to determine the geodesic diameter for shape normalization.
 
     Returns
     -------
@@ -75,11 +74,6 @@ def create_planetswe_sphere(path, normalization_method="hdm", processes=1):
     longitude_phi = np.array(file_content["dimensions"]["phi"])
     colatitude_theta = np.array(file_content["dimensions"]["theta"])
     sphere = create_sphere(colatitude_theta, longitude_phi)
-    sphere, geodesic_diameter = normalize_shape(
-        sphere,
-        method=normalization_method,
-        processes=processes
-    )
     return sphere
 
 
