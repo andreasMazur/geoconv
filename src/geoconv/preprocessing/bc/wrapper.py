@@ -1,4 +1,5 @@
 from geoconv.preprocessing.bc.bc_utils import create_template_matrix, interpolation
+from geoconv.utils.misc import chunkify
 
 from tqdm import tqdm
 from multiprocessing import Pool
@@ -6,7 +7,7 @@ from multiprocessing import Pool
 import numpy as np
 
 
-def compute_barycentric_coordinates(atlas, n_radial=2, n_angular=4, radius=0.05, processes=1):
+def compute_barycentric_coordinates(atlas, n_radial=2, n_angular=4, radius=0.05):
     """Compute the barycentric coordinates for a given atlas.
 
     Parameters
@@ -19,8 +20,6 @@ def compute_barycentric_coordinates(atlas, n_radial=2, n_angular=4, radius=0.05,
         The amount of angular coordinates of the template you wish to use.
     radius: float
         The radius of the template of the template you wish to use.
-    processes: int
-        The amount of processes to use for parallel computation.
 
     Returns
     -------
@@ -35,31 +34,37 @@ def compute_barycentric_coordinates(atlas, n_radial=2, n_angular=4, radius=0.05,
             - B[a, b, c, :, 1]: Returns the **indices** of the nodes that construct the triangle containing the template
                                 vertex (b, c) in chart centered in node `a`
     """
+    # Fix for what chart BC shall be computed
+    chart_indices = np.arange(atlas.triangle_mesh.vertices.shape[0])
+    chart_indices = chunkify(chart_indices, chunks=atlas.chunks)
+
     # Define template vertices at which interpolation values will be needed
     template_matrix = create_template_matrix(
         n_radial=n_radial, n_angular=n_angular, radius=radius, in_cart=True
-    )
+    ).reshape(-1, 2)
 
-    chart_indices = range(atlas.triangle_mesh.vertices.shape[0]) if atlas.chart_indices is None else atlas.chart_indices
-    n_charts = len(chart_indices)
+    bc = []
+    for sub_list in tqdm(chart_indices, postfix="Computing barycentric coordinates.."):
+        # Cross chart indices and template vertices
+        query_points = np.tile(template_matrix[None, ...], reps=[sub_list.shape[0], 1, 1]).reshape(-1, 2)
+        sub_list = np.tile(sub_list[:, None], reps=[1, n_radial * n_angular]).reshape(-1)
 
-    triples = [
-       (
-           template_matrix[radial_coordinate, angular_coordinate],
-           atlas.chart_triangles[chart_idx],
-           atlas.chart_faces[chart_idx]
-       )
-        for chart_idx in chart_indices
-        for angular_coordinate in range(n_angular)
-        for radial_coordinate in range(n_radial)
-    ]
-    with Pool(processes) as p:
-        bc = p.starmap(
-            interpolation,
-            tqdm(triples, total=len(triples), postfix="Computing barycentric coordinates.."),
+        # Compute barycentric coordinates
+        bc.append(
+            compute_barycentric_coordinates_random_points(
+                atlas=atlas,
+                chart_indices=sub_list,
+                query_points=query_points,
+                processes=atlas.processes,
+                verbose=False
+            )
         )
 
-    return np.array(bc).reshape(n_charts, n_radial, n_angular, 3, 2)
+    # Concat to one array
+    bc = np.concatenate(bc, axis=0)
+
+    # Reshape to standard format
+    return bc.reshape(atlas.triangle_mesh.vertices.shape[0], n_radial, n_angular, 3, 2)
 
 
 def compute_barycentric_coordinates_random_points(atlas, chart_indices, query_points, processes=1, verbose=True):
@@ -90,9 +95,12 @@ def compute_barycentric_coordinates_random_points(atlas, chart_indices, query_po
     # Check whether each query point can be associated to a chart
     assert chart_indices.shape[0] == query_points.shape[0], "Each query point must be associated with one chart index!"
 
+    # Determine faces and triangles of required charts
+    chart_faces, chart_triangles = atlas.get_faces_and_triangles(chart_indices=np.unique(chart_indices))
+
     # Create triples
     triples = [
-        (query_point, atlas.chart_triangles[chart_idx], atlas.chart_faces[chart_idx])
+        (query_point, chart_triangles[chart_idx], chart_faces[chart_idx])
         for query_point, chart_idx in zip(query_points, chart_indices)
     ]
 
@@ -112,5 +120,5 @@ def compute_barycentric_coordinates_random_points(atlas, chart_indices, query_po
             else:
                 bc = p.starmap(interpolation, triples)
 
-    # Put barycentric coordinates into their standard shape (without batch dimension, cf. return doc-string):
+    # Put barycentric coordinates into their standard shape (without batch dimension, cf. return doc-string)
     return np.array(bc).reshape(query_points.shape[0], 3, 2)

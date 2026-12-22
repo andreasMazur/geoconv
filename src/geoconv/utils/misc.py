@@ -4,6 +4,104 @@ from tqdm import tqdm
 
 import numpy as np
 import trimesh
+import math
+import os
+
+
+def update_disk_arr(filepath, arr_to_add):
+    """Extends the left-most dimension of a *.npy file stored on the disk by new entries.
+
+    Parameters
+    ----------
+    filepath: str
+        The path to the *.npy file to extend.
+    arr_to_add: np.ndarray
+        The array to add on the already saved elements.
+    """
+    if os.path.isfile(filepath):
+        # Load existing charts via memory mapped array
+        existing_axes = np.load(filepath, mmap_mode="r")
+
+        # Create new array on disk
+        all_axes = np.lib.format.open_memmap(
+            f"{filepath}_updated.npy",
+            mode="w+",
+            dtype=existing_axes.dtype,
+            shape=(existing_axes.shape[0] + arr_to_add.shape[0], *existing_axes.shape[1:])
+        )
+
+        # Add new chunks to old chunks
+        all_axes[:existing_axes.shape[0]] = existing_axes
+        all_axes[existing_axes.shape[0]:] = arr_to_add
+        all_axes.flush()
+
+        # Clear RAM
+        del all_axes, existing_axes
+
+        # Overwrite old file
+        os.rename(f"{filepath}_updated.npy", filepath)
+    else:
+        np.save(filepath, arr_to_add)
+
+
+def determine_faces_for_charts(triangle_mesh, local_charts, chart_indices=None):
+    """For each local chart, this function extracts those faces for which local coordinates exist.
+
+    Parameters
+    ----------
+    triangle_mesh: trimesh.Trimesh
+        The underlying triangle mesh for the given local charts.
+    local_charts: np.ndarray
+        The local charts for the given triangle mesh.
+    chart_indices: np.ndarray | None
+        The origin vertex indices of the provided charts
+
+    Returns
+    -------
+    dict:
+        The completely included triangles within the local charts.
+    """
+    # Zip origin vertex indices with their corresponding charts
+    if chart_indices is None:
+        chart_indices = np.arange(local_charts.shape[0])
+    else:
+        local_charts = local_charts[chart_indices]
+
+    available_faces = {}
+    for chart_idx, chart in zip(chart_indices, local_charts):
+        # Find mask that describes which faces consist of vertices whose local coordinates are all available
+        faces_in_local_coords = chart[triangle_mesh.faces]
+        mask = faces_in_local_coords[..., 0] != np.inf
+        all_coords_available = mask.astype(np.int32).prod(axis=-1).astype(np.bool_)
+
+        # Store result in dictionary
+        available_faces[chart_idx] = np.array(triangle_mesh.faces[all_coords_available])
+    return available_faces
+
+
+def chunkify(arr, chunks):
+    """Splits an array into multiple chunks.
+
+    Parameters
+    ----------
+    arr: np.ndarray
+        The array to split.
+    chunks: int
+        The number of splits/chunks.
+
+    Returns
+    -------
+    return: np.ndarray
+        The split array.
+    """
+    if arr.shape[0] < chunks:
+        chunkified = [arr[i].reshape(1) for i in range(arr.shape[0])]
+    elif arr.shape[0] % chunks != 0:
+        chunk_size = math.floor(arr.shape[0] / chunks)
+        chunkified = [arr[p * chunk_size:(p + 1) * chunk_size] for p in range(chunks + 1)]
+    else:
+        chunkified = np.split(arr, chunks)
+    return chunkified
 
 
 def angle_distance(theta_max, theta_min):

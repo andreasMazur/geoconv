@@ -1,17 +1,20 @@
-from geoconv.preprocessing.bc.bc_utils import polar_to_cart
 from geoconv.preprocessing.bc.wrapper import (
     compute_barycentric_coordinates,
     compute_barycentric_coordinates_random_points
 )
-from geoconv.preprocessing.distance_computation import normalize_shape, calculate_local_charts
+from geoconv.preprocessing.distance_computation import (
+    normalize_shape,
+    calculate_local_charts,
+    compute_chart_radius_statistics
+)
+from geoconv.utils.misc import determine_faces_for_charts
 from geoconv.utils.parallel_transport import compute_parallel_transport, concat_bc_and_angles
 
-from tqdm import tqdm
 from matplotlib import pyplot as plt
 from matplotlib.collections import PolyCollection
 from matplotlib.patches import Circle
 
-import matplotlib.cm as cm
+import matplotlib as mpl
 import numpy as np
 import trimesh
 import h5py
@@ -38,33 +41,6 @@ def longest_axis_normalization(triangle_mesh):
     normalized_vertices = triangle_mesh.vertices / np.max([x_length, y_length, z_length])
     normalized_vertices = normalized_vertices - np.mean(normalized_vertices, axis=0)
     return trimesh.Trimesh(vertices=normalized_vertices, faces=triangle_mesh.faces)
-
-
-def determine_faces_for_charts(triangle_mesh, local_charts):
-    """For each local chart, this function extracts those faces for which local coordinates exist.
-
-    Parameters
-    ----------
-    triangle_mesh : trimesh.Trimesh
-        The underlying triangle mesh for the given local charts.
-    local_charts : np.ndarray
-        The local charts for the given triangle mesh.
-
-    Returns
-    -------
-    dict:
-        The completely included triangles within the local charts.
-    """
-    available_faces = {}
-    for chart_idx, chart in tqdm(enumerate(local_charts), desc="Extracting faces from local charts"):
-        # Find mask that describes which faces consist of vertices whose local coordinates are all available
-        faces_in_local_coords = chart[triangle_mesh.faces]
-        mask = faces_in_local_coords[..., 0] != np.inf
-        all_coords_available = mask.astype(np.int32).prod(axis=-1).astype(np.bool_)
-
-        # Store result in dictionary
-        available_faces[chart_idx] = np.array(triangle_mesh.faces[all_coords_available])
-    return available_faces
 
 
 def load_available_template_configs(filepath):
@@ -116,23 +92,26 @@ def load_atlas(filepath):
         faces = np.array(f["triangle_mesh/faces"])
         triangle_mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
 
+        # These attributes were added after the initial atlas format. Defaults keep older atlas files loadable.
+        chunks = f.attrs.get("chunks", 1)
+        chart_chunks_filepath = f.attrs.get("chart_chunks_filepath", "")
+        gauges_chunks_filepath = f.attrs.get("gauges_chunks_filepath", "")
+
+        # Load meta information before charts, since charts may live in a separate NPY file.
+        if isinstance(chart_chunks_filepath, bytes):
+            chart_chunks_filepath = chart_chunks_filepath.decode("utf-8")
+        else:
+            chart_chunks_filepath = str(chart_chunks_filepath)
+
         # Load charts information
-        charts = np.array(f[f"charts_information/charts"])
+        if chart_chunks_filepath:
+            charts = np.load(chart_chunks_filepath, mmap_mode="r")
+        else:
+            charts = np.array(f["charts_information/charts"])
         chart_radii = np.array(f[f"charts_information/chart_radii"])
 
         # Load custom arrays
         custom_arrays = {key: np.array(arr) for key, arr in f["custom_arrays"].items()}
-        chart_indices = range(vertices.shape[0])
-
-        # Load chart face information
-        chart_faces = {}
-        for origin_vertex_idx in chart_indices:
-            chart_faces[origin_vertex_idx] = np.array(f[f"charts_faces/{origin_vertex_idx}"])
-
-        # Load chart triangle information
-        chart_triangles = {}
-        for origin_vertex_idx in chart_indices:
-            chart_triangles[origin_vertex_idx] = np.array(f[f"charts_triangles/{origin_vertex_idx}"])
 
         # Load meta information
         max_radius = f.attrs.get("max_radius")
@@ -167,6 +146,13 @@ def load_atlas(filepath):
     atlas.max_radius = max_radius
     atlas.method = method
     atlas.processes = processes
+    atlas.chunks = int(chunks)
+    atlas.chart_chunks_filepath = (
+        chart_chunks_filepath.decode("utf-8") if isinstance(chart_chunks_filepath, bytes) else str(chart_chunks_filepath)
+    )
+    atlas.gauges_chunks_filepath = (
+        gauges_chunks_filepath.decode("utf-8") if isinstance(gauges_chunks_filepath, bytes) else str(gauges_chunks_filepath)
+    )
     atlas.original_geodesic_diameter = original_geodesic_diameter
 
     # Set chart statistics
@@ -180,8 +166,6 @@ def load_atlas(filepath):
     atlas.triangle_mesh = triangle_mesh
     atlas.charts = charts
     atlas.chart_radii = chart_radii
-    atlas.chart_faces = chart_faces
-    atlas.chart_triangles = chart_triangles
 
     # Set barycentric coordinates
     atlas.barycentric_coordinates = barycentric_coordinates
@@ -225,12 +209,16 @@ class Atlas:
         The standard deviation of observed geodesic distances among all charts.
     median_chart_radius: float
         The median observed geodesic distance among all charts.
-    chart_faces: dict
-        A dictionary that contains the faces that can be entirely described by local coordinates of charts.
-    chart_triangles: dict
-        A dictionary that contains the triangles that can be entirely described by local coordinates of charts.
     barycentric_coordinates: dict
         A dictionary that contains barycentric coordinates that are computed with the given charts.
+    chunks: int
+        The number of chunks the triangle mesh is divided into during preprocessing.
+    chart_chunks_filepath: str
+        Provide a string in case intermediate geodesic distance results during chart computation should be stored
+        on the disk instead of RAM.
+    gauges_chunks_filepath: str
+        Provide a string in case intermediate geodesic distance results during chart computation should be stored
+        on the disk instead of RAM.
     """
     def __init__(self,
                  triangle_mesh,
@@ -238,7 +226,11 @@ class Atlas:
                  method="hdm",
                  normalization_method="hdm",
                  processes=1,
-                 charts=None):
+                 charts=None,
+                 init_with_parallel_transport=True,
+                 chunks=1,
+                 chart_chunks_filepath="",
+                 gauges_chunks_filepath=""):
         """Initializes the object.
             
         Parameters
@@ -255,6 +247,16 @@ class Atlas:
             The number of concurrent processes to compute local charts and barycentric coordinates.
         charts: np.ndarray | None
             When given, existing charts for the given triangle mesh.
+        init_with_parallel_transport: bool
+            Whether to compute the parallel transport during Atlas initialization.
+        chunks: int
+            The number of chunks the triangle mesh is divided into during preprocessing.
+        chart_chunks_filepath: str
+            Provide a string in case intermediate geodesic distance results during chart computation should be stored
+            on the disk instead of RAM.
+        gauges_chunks_filepath: str
+            Provide a string in case intermediate geodesic distance results during chart computation should be stored
+            on the disk instead of RAM.
         """
         ######################################################################
         # Miscellaneous
@@ -262,6 +264,9 @@ class Atlas:
         self.max_radius = max_radius
         self.method = method
         self.processes = processes
+        self.chunks = chunks
+        self.chart_chunks_filepath = chart_chunks_filepath
+        self.gauges_chunks_filepath = gauges_chunks_filepath
 
         # Placeholder for custom numpy arrays (e.g., vertex associated ground truth values)
         self.custom_arrays = {}
@@ -288,11 +293,15 @@ class Atlas:
         # Compute local charts
         if charts is None:
             self.charts = calculate_local_charts(
-                self.triangle_mesh,
+                triangle_mesh=self.triangle_mesh,
                 method=method,
                 processes=processes,
                 max_radius=max_radius,
-                calculate_angle=True
+                compute_angles=True,
+                chart_indices=None,
+                in_cartesian=True,
+                chunks=self.chunks,
+                charts_path=self.chart_chunks_filepath
             )
         else:
             warnings.warn(
@@ -303,33 +312,28 @@ class Atlas:
             self.charts = charts
 
         # Compute chart radii statistics
-        self.chart_radii = np.array([distances[distances != np.inf].max() for distances in self.charts[..., 0]])
-        self.max_chart_radius = self.chart_radii.max()
-        self.min_chart_radius = self.chart_radii.min()
-        self.avg_chart_radius = self.chart_radii.mean()
-        self.std_chart_radius = self.chart_radii.std()
-        self.median_chart_radius = np.median(self.chart_radii)
+        chart_stats = compute_chart_radius_statistics(self.charts, chunks=self.chunks, charts_are_in_cart=True)
+        self.chart_radii = chart_stats["chart_radii"]
+        self.max_chart_radius = chart_stats["max_chart_radius"]
+        self.min_chart_radius = chart_stats["min_chart_radius"]
+        self.avg_chart_radius = chart_stats["avg_chart_radius"]
+        self.std_chart_radius = chart_stats["std_chart_radius"]
+        self.median_chart_radius = chart_stats["median_chart_radius"]
 
         ######################################################################
         # II) Barycentric coordinates preparation
         ######################################################################
         self.barycentric_coordinates = {}
 
-        # Convert chart coordinates into cartesian coordinates (required by BC-computation)
-        self.charts = polar_to_cart(self.charts[..., 1], self.charts[..., 0])
-
-        # Store faces and triangles (required by BC-computation)
-        self.chart_faces = determine_faces_for_charts(triangle_mesh, self.charts)
-        self.chart_triangles = {k: np.array(self.charts[k][v]) for k, v in self.chart_faces.items()}
-
         ######################################################################
         # III) Compute parallel transport angles relative to GeoConv's charts
         ######################################################################
         self.parallel_transport = np.array([-1.])
-        self.determine_parallel_transport_angles()
+        if init_with_parallel_transport:
+            self.determine_parallel_transport_angles()
 
     def save_training_data(self, filepath, save_vertices=True, save_parallel_transport=False):
-        """Saves only information that is required to train IMCNNs.
+        """Saves only information that is required to train surface CNNs.
 
         Parameters
         ----------
@@ -379,6 +383,7 @@ class Atlas:
         try_no: int
             The number of times that have been attempted to save the atlas.
         """
+
         filepath = f"{filepath}.hdf5" if not filepath.endswith(".hdf5") else filepath
         filepath_tmp = f"{os.path.dirname(filepath)}/{filepath.split('/')[-1][:-5]}.tmp.hdf5"
         f = h5py.File(filepath_tmp, "w")
@@ -392,23 +397,17 @@ class Atlas:
 
             # Save chart information
             h5_charts_information = f.create_group("charts_information")
-            h5_charts_information.create_dataset("charts", data=self.charts)
+            if not self.chart_chunks_filepath:
+                h5_charts_information.create_dataset("charts", data=self.charts)
             h5_charts_information.create_dataset("chart_radii", data=self.chart_radii)
-
-            # Save chart face information
-            h5_charts_faces_information = f.create_group("charts_faces")
-            for k, v in self.chart_faces.items():
-                h5_charts_faces_information.create_dataset(f"{k}", data=v, compression="gzip")
-
-            # Save chart triangle information
-            h5_charts_triangle_information = f.create_group("charts_triangles")
-            for k, v in self.chart_triangles.items():
-                h5_charts_triangle_information.create_dataset(f"{k}", data=v, compression="gzip")
 
             # Save meta information
             f.attrs["max_radius"] = self.max_radius
             f.attrs["method"] = self.method
             f.attrs["processes"] = self.processes
+            f.attrs["chunks"] = self.chunks
+            f.attrs["chart_chunks_filepath"] = self.chart_chunks_filepath
+            f.attrs["gauges_chunks_filepath"] = self.gauges_chunks_filepath
             f.attrs["original_geodesic_diameter"] = self.original_geodesic_diameter
 
             # Save chart radius statistics
@@ -457,6 +456,7 @@ class Atlas:
     def visualize_chart(self,
                         chart_idx,
                         visualize_3d=False,
+                        additional_3d_scatter_dots=None,
                         show_statistics=True,
                         show_vertex_indices=False,
                         save_path="",
@@ -477,6 +477,8 @@ class Atlas:
             The index of the chart to visualize.
         visualize_3d: bool
             Whether to show the chart on the shape in 3D.
+        additional_3d_scatter_dots: np.ndarray | None
+            An N x 3 shaped array, containing dots which are supposed to be displayed in the 3D plot.
         show_statistics: bool
             Whether to include statistics in the plot.
         show_vertex_indices: bool
@@ -515,21 +517,27 @@ class Atlas:
                 axis=-1
             )
 
+            # Create scatter point cloud
+            if additional_3d_scatter_dots is not None:
+                scatter_pc = trimesh.PointCloud(additional_3d_scatter_dots)
+            else:
+                scatter_pc = trimesh.PointCloud(np.zeros(shape=(0, 3)))
+
             # Visualize radial coordinates
             color_array = np.full((self.charts.shape[0], 4), fill_value=[1, 1, 1, 0.75])
             chart = selected_chart[:, 0]
             chart = (chart - chart.min()) / (chart.max() - chart.min())
-            colors = cm.get_cmap("Reds")(chart)
+            colors = mpl.colormaps["Reds"](chart)
             color_array[self.charts[chart_idx, :, 0] != np.inf] = colors
-            trimesh.PointCloud(self.triangle_mesh.vertices, colors=color_array).show()
+            trimesh.Scene([trimesh.PointCloud(self.triangle_mesh.vertices, colors=color_array), scatter_pc]).show()
 
             # Visualize angular coordinates
             color_array = np.full((self.charts.shape[0], 4), fill_value=[1, 1, 1, 0.75])
             chart = selected_chart[:, 1]
             chart = (chart - chart.min()) / (chart.max() - chart.min())
-            colors = cm.get_cmap("Greens")(chart)
+            colors = mpl.colormaps["Greens"](chart)
             color_array[self.charts[chart_idx, :, 0] != np.inf] = colors
-            trimesh.PointCloud(self.triangle_mesh.vertices, colors=color_array).show()
+            trimesh.Scene([trimesh.PointCloud(self.triangle_mesh.vertices, colors=color_array), scatter_pc]).show()
 
         # Create plot
         assert None not in [fig, ax], (
@@ -543,14 +551,17 @@ class Atlas:
         chart = self.charts[chart_idx]
         chart = chart[chart[:, 0] != np.inf]
 
+        # Retrieve faces and geodesic triangles
+        chart_faces, chart_triangles = self.get_faces_and_triangles(chart_indices=np.array([chart_idx]))
+
         # Scatter plot
-        polygons = PolyCollection(self.chart_triangles[chart_idx], alpha=0.4, edgecolors="red")
+        polygons = PolyCollection(chart_triangles[chart_idx], alpha=0.4, edgecolors="red")
         ax.add_collection(polygons)
 
         # Annotate each point with its number
         if show_vertex_indices:
-            cf = self.chart_faces[chart_idx]
-            ct = self.chart_triangles[chart_idx]
+            cf = chart_faces[chart_idx]
+            ct = chart_triangles[chart_idx]
             for f, t in zip(cf, ct):
                 for idx in range(3):
                     plt.text(t[idx][0], t[idx][1], str(f[idx]), fontsize=8, ha="right", va="bottom")
@@ -713,7 +724,7 @@ class Atlas:
 
         return ambient_coordinates
 
-    def determine_barycentric_coordinates(self, n_radial, n_angular, template_radius, processes=None):
+    def determine_barycentric_coordinates(self, n_radial, n_angular, template_radius):
         """Computes and stores barycentric coordinates for one template resolution.
 
         Parameters
@@ -724,20 +735,32 @@ class Atlas:
             The number of angular coordinates.
         template_radius: float
             The template radius.
-        processes: int
-            The number of concurrent processes to compute local charts and barycentric coordinates.
         """
         self.barycentric_coordinates[(n_radial, n_angular, template_radius)] = compute_barycentric_coordinates(
-            self,
-            n_radial=n_radial,
-            n_angular=n_angular,
-            radius=template_radius,
-            processes=self.processes if processes is None else processes
+            self, n_radial=n_radial, n_angular=n_angular, radius=template_radius
         )
 
     def determine_parallel_transport_angles(self):
         """Computes and stores parallel transport angles"""
         self.parallel_transport = compute_parallel_transport(atlas=self)
+
+    def get_faces_and_triangles(self, chart_indices=None):
+        """Retrieves faces and geodesic triangles.
+
+        Parameters
+        ----------
+        chart_indices: np.ndarray
+            A 1D-array of shape (N, ). Each entry represents an index of the chart (i.e., the vertex index of the
+            chart's origin). Entry 'chart_indices[i]' is the used chart for 'query_points[i]'.
+
+        Returns
+        -------
+        (dict, dict):
+            The first dictionary contains the faces and the second dictionary contains the synchronized triangles.
+        """
+        chart_faces = determine_faces_for_charts(self.triangle_mesh, self.charts, chart_indices=chart_indices)
+        chart_triangles = {k: np.array(self.charts[k][v]) for k, v in chart_faces.items()}
+        return chart_faces, chart_triangles
 
     def store_array(self, dictionary):
         """Stores custom arrays in the atlas.
@@ -759,7 +782,7 @@ class Atlas:
         """
         assert linear_transformation.shape == (2, 2), "The linear transformation must be a single 2 by 2 matrix."
 
-        # 1.) Transform charts
+        # 1.) Transform charts - TODO: chunkify
         charts = np.einsum("ij,xyj->xyi", linear_transformation, self.charts)
 
         # 2.) Translate Cartesian to polar coordinates
@@ -769,6 +792,7 @@ class Atlas:
         angles = np.arctan2(charts[..., 1], charts[..., 0])
         angles[np.isnan(angles)] = -1.
         charts = np.stack([radii, angles], axis=-1)
+
         return Atlas(
             triangle_mesh=self.triangle_mesh,
             max_radius=self.max_radius,

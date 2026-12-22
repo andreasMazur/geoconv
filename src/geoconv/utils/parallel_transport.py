@@ -1,3 +1,5 @@
+from geoconv.utils.misc import chunkify, update_disk_arr
+
 from tqdm import tqdm
 
 import potpourri3d as pp3d
@@ -21,35 +23,53 @@ def get_atlas_frames(atlas, fallback_solutions):
         Two arrays of shape (N, 3). The first contains the 3D x-axes of all atlas charts. The second contains 3D y-axes
         of all atlas charts.
     """
-    # Determine 2D axis length
-    # 'radial_coordinates': (n_vertices, n_vertices)
-    radial_coordinates = np.linalg.norm(atlas.charts, axis=-1)
-    axis_len = radial_coordinates[np.logical_and(radial_coordinates != np.inf, radial_coordinates > 0.)].mean()
-
-    # 'axes': (n_vertices, 2)
-    axes = np.tile(np.array([[axis_len, 0.]]), (atlas.charts.shape[0], 1))
-
-    # Get ambient space representation of all chart axes
-    # 'gc_axes': (n_vertices, 3)
-    gc_x_axes = atlas.get_ambient_space_coordinates(
-        chart_indices=np.arange(atlas.charts.shape[0]),
-        surface_points=axes,
-        normal_offset=0.,
-        verbose=True,
-        processes=atlas.processes
-    )
-    gc_x_axes = gc_x_axes - np.asarray(atlas.triangle_mesh.vertices)
-
-    # Normalize axes lengths to one or add fallback solution to result in case of degenerate charts
-    # 'gc_axes': (n_vertices, 1)
-    axis_norms = np.linalg.norm(gc_x_axes, axis=-1)[:, None]
-    assert fallback_solutions.shape[0] == axis_norms.shape[0], (
+    # Verify that enough fallback solutions are available
+    n_charts = atlas.charts.shape[0]
+    assert fallback_solutions.shape[0] == n_charts, (
         f"You need to provide a fallback solution for each vector that you expect. Currently you expect "
-        f"{fallback_solutions.shape[0]} ambient space vectors but provide only {axis_norms.shape[0]} fallbacks."
+        f"{n_charts} ambient space vectors but provide only {fallback_solutions.shape[0]} fallbacks."
     )
+
+    # Chunkify to reduce "chart_faces" and "chart_triangles" in BC computation
+    chart_indices = np.arange(n_charts)
+    chart_indices = chunkify(chart_indices, chunks=atlas.chunks)
+
+    all_gc_x_axes = []
+    for subset_chart_indices in tqdm(chart_indices, postfix="Retrieving chart gauges.."):
+        # Determine 2D axis length
+        # 'radial_coordinates': (subset, n_vertices)
+        radial_coordinates = np.linalg.norm(atlas.charts[subset_chart_indices], axis=-1)
+        axis_len = radial_coordinates[np.logical_and(radial_coordinates != np.inf, radial_coordinates > 0.)].mean()
+
+        # 'axes': (subset, 2)
+        axes = np.tile(np.array([[axis_len, 0.]]), (subset_chart_indices.shape[0], 1))
+
+        # Get ambient space representation of all chart axes
+        # 'gc_axes': (subset, 3)
+        gc_x_axes = atlas.get_ambient_space_coordinates(
+            chart_indices=subset_chart_indices,
+            surface_points=axes,
+            normal_offset=0.,
+            verbose=False,
+            processes=atlas.processes
+        )
+        gc_x_axes = gc_x_axes - np.asarray(atlas.triangle_mesh.vertices[subset_chart_indices])
+
+        # Normalize axes lengths to one or add fallback solution to result in case of degenerate charts
+        # 'gc_axes': (subset, 1)
+        axis_norms = np.linalg.norm(gc_x_axes, axis=-1)[:, None]
+        gc_x_axes = np.where(axis_norms > 0, gc_x_axes / axis_norms, fallback_solutions[subset_chart_indices])
+
+        if len(atlas.gauges_chunks_filepath) > 0:
+            update_disk_arr(atlas.gauges_chunks_filepath, arr_to_add=gc_x_axes)
+        else:
+            all_gc_x_axes.append(gc_x_axes)
 
     # 'return': (n_vertices, 3)
-    return np.where(axis_norms > 0, gc_x_axes / axis_norms, fallback_solutions)
+    if len(atlas.gauges_chunks_filepath) > 0:
+        return np.load(atlas.gauges_chunks_filepath, mmap_mode="r")
+    else:
+        return np.concatenate(all_gc_x_axes, axis=0)
 
 
 def compute_parallel_transport(atlas):
@@ -87,10 +107,10 @@ def compute_parallel_transport(atlas):
     frames that Potpourri3D's MeshVectorHeatSolver uses. Therefore, we compute basis changes (between 3D LRFs with
     z-coordinates set to zero):
 
-    - Step 1) Select GC's x-axis: v^{GC} = [1 0 0]
-    - Step 2) Perform a basis change to PP's frame: v_{GC}^{PP} = [x y 0]
+    - Step 1) Select GC's x-axis: v^{GC} = [1 0]
+    - Step 2) Perform a basis change to PP's frame: v_{GC}^{PP} = [x y]
     - Step 3) Compute the transport: P(v_{GC}^{PP})^{PP} = [\tilde{x} \tilde{y}]
-    - Step 4) Perform a basis change back to GC's frame: P(v_{GC}^{PP})_{PP}^{GC} = [b_x b_y 0]
+    - Step 4) Perform a basis change back to GC's frame: P(v_{GC}^{PP})_{PP}^{GC} = [b_x b_y]
     - Step 5) Compute \theta = atan2(b_y, b_x)
 
     The transport angle \theta is now computed relative to GeoConv's frames A and B. Lastly, considering that we
@@ -111,8 +131,7 @@ def compute_parallel_transport(atlas):
         local chart at vertex 'b'.
     """
     # Initialize solver
-    triangle_mesh = atlas.triangle_mesh
-    solver = pp3d.MeshVectorHeatSolver(V=triangle_mesh.vertices, F=triangle_mesh.faces)
+    solver = pp3d.MeshVectorHeatSolver(V=atlas.triangle_mesh.vertices, F=atlas.triangle_mesh.faces)
 
     # 3D LRFs from potpourri3d
     # 'pp_?_axes': (n_vertices, 3)
